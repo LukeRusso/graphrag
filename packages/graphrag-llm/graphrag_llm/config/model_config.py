@@ -40,6 +40,11 @@ class ModelConfig(BaseModel):
         description="Base keyword arguments to pass to the model provider's API.",
     )
 
+    request_timeout: float | None = Field(
+        default=None,
+        description="Timeout in seconds for a single request to the model provider.",
+    )
+
     api_base: str | None = Field(
         default=None,
         description="The base URL for the API, required for some providers like Azure.",

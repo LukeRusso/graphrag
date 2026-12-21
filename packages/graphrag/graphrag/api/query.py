@@ -48,6 +48,10 @@ from graphrag.query.indexer_adapters import (
     read_indexer_reports,
     read_indexer_text_units,
 )
+from graphrag.query.structured_search.base import SearchResult
+from graphrag.query.structured_search.global_search.search import (
+    compute_contributing_context,
+)
 from graphrag.utils.api import (
     get_embedding_store,
     load_search_prompt,
@@ -71,10 +75,19 @@ async def global_search(
     query: str,
     callbacks: list[QueryCallbacks] | None = None,
     verbose: bool = False,
-) -> tuple[
-    str | dict[str, Any] | list[dict[str, Any]],
-    str | list[pd.DataFrame] | dict[str, pd.DataFrame],
-]:
+    return_contributing: bool = False,
+) -> (
+    tuple[
+        str | dict[str, Any] | list[dict[str, Any]],
+        str | list[pd.DataFrame] | dict[str, pd.DataFrame],
+    ]
+    | tuple[
+        str | dict[str, Any] | list[dict[str, Any]],
+        str | list[pd.DataFrame] | dict[str, pd.DataFrame],
+        dict[str, pd.DataFrame],
+        str,
+    ]
+):
     """Perform a global search and return the context data and response.
 
     Parameters
@@ -97,13 +110,26 @@ async def global_search(
     callbacks = callbacks or []
     full_response = ""
     context_data = {}
+    map_responses: list[SearchResult] = []
+    context_chunks: str | list[str] = []
 
     def on_context(context: Any) -> None:
         nonlocal context_data
         context_data = context
 
+    def on_map_response_start(map_response_contexts: list[str]) -> None:
+        nonlocal context_chunks
+        context_chunks = map_response_contexts
+
+    def on_map_response_end(map_response_outputs: list[SearchResult]) -> None:
+        nonlocal map_responses
+        map_responses = map_response_outputs
+
     local_callbacks = NoopQueryCallbacks()
     local_callbacks.on_context = on_context
+    if return_contributing:
+        local_callbacks.on_map_response_start = on_map_response_start
+        local_callbacks.on_map_response_end = on_map_response_end
     callbacks.append(local_callbacks)
 
     logger.debug("Executing global search query: %s", query)
@@ -120,7 +146,15 @@ async def global_search(
     ):
         full_response += chunk
     logger.debug("Query response: %s", truncate(full_response, 400))
-    return full_response, context_data
+    if not return_contributing:
+        return full_response, context_data
+    contributing_context_data, attribution_mode = compute_contributing_context(
+        map_responses=map_responses,
+        context_records=context_data if isinstance(context_data, dict) else {},
+        context_chunks=context_chunks or None,
+        final_text=full_response,
+    )
+    return full_response, context_data, contributing_context_data, attribution_mode
 
 
 @validate_call(config={"arbitrary_types_allowed": True})

@@ -55,6 +55,7 @@ class LiteLLMCompletion(LLMCompletion):
     _tokenizer: "Tokenizer"
     _rate_limiter: "RateLimiter | None"
     _retrier: "Retry | None"
+    _timeout: "float | None"
 
     def __init__(
         self,
@@ -70,6 +71,7 @@ class LiteLLMCompletion(LLMCompletion):
         cache_key_creator: "CacheKeyCreator",
         azure_cognitive_services_audience: str = "https://cognitiveservices.azure.com/.default",
         drop_unsupported_params: bool = True,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize LiteLLMCompletion.
@@ -98,6 +100,8 @@ class LiteLLMCompletion(LLMCompletion):
                 The audience for Azure Cognitive Services when using Managed Identity.
             drop_unsupported_params: bool (default: True)
                 Whether to drop unsupported parameters for the model provider.
+            timeout: float | None (default: None)
+                Timeout in seconds for a single request to the model provider.
         """
         self._model_id = model_id
         self._model_config = model_config
@@ -109,11 +113,13 @@ class LiteLLMCompletion(LLMCompletion):
         self._cache_key_creator = cache_key_creator
         self._rate_limiter = rate_limiter
         self._retrier = retrier
+        self._timeout = timeout if timeout is not None else model_config.request_timeout
 
         self._completion, self._completion_async = _create_base_completions(
             model_config=model_config,
             drop_unsupported_params=drop_unsupported_params,
             azure_cognitive_services_audience=azure_cognitive_services_audience,
+            timeout=self._timeout,
         )
 
         self._completion, self._completion_async = with_middleware_pipeline(
@@ -223,6 +229,7 @@ def _create_base_completions(
     model_config: "ModelConfig",
     drop_unsupported_params: bool,
     azure_cognitive_services_audience: str,
+    timeout: float | None = None,
 ) -> tuple["LLMCompletionFunction", "AsyncLLMCompletionFunction"]:
     """Create base completions for LiteLLM.
 
@@ -242,6 +249,10 @@ def _create_base_completions(
         "api_version": model_config.api_version,
         **model_config.call_args,
     }
+
+    effective_timeout = timeout if timeout is not None else model_config.request_timeout
+    if effective_timeout is not None:
+        base_args["timeout"] = effective_timeout
 
     if model_config.auth_method == AuthMethod.AzureManagedIdentity:
         base_args["azure_ad_token_provider"] = get_bearer_token_provider(

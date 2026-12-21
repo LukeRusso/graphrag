@@ -133,18 +133,22 @@ def create_completion(
         )
         metrics_processor = create_metrics_processor(model_config.metrics)
 
+    init_args: dict[str, Any] = {
+        **extra,
+        "model_id": model_id,
+        "model_config": model_config,
+        "tokenizer": tokenizer,
+        "metrics_store": metrics_store,
+        "metrics_processor": metrics_processor,
+        "rate_limiter": rate_limiter,
+        "retrier": retrier,
+        "cache": cache,
+        "cache_key_creator": cache_key_creator,
+    }
+    if model_config.request_timeout is not None:
+        init_args["timeout"] = model_config.request_timeout
+
     return completion_factory.create(
         strategy=strategy,
-        init_args={
-            **extra,
-            "model_id": model_id,
-            "model_config": model_config,
-            "tokenizer": tokenizer,
-            "metrics_store": metrics_store,
-            "metrics_processor": metrics_processor,
-            "rate_limiter": rate_limiter,
-            "retrier": retrier,
-            "cache": cache,
-            "cache_key_creator": cache_key_creator,
-        },
+        init_args=init_args,
     )

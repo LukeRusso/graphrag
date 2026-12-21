@@ -4,8 +4,11 @@
 """The GlobalSearch Implementation."""
 
 import asyncio
+import csv
+import io
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
@@ -42,6 +45,193 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_CITATION_RE = re.compile(r"\[Data:\s*Reports\s*\(([^)]*)\)\]")
+
+
+def _report_id(value: Any) -> int | None:
+    """Return a report id as an int, or None when it is not numeric."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        try:
+            numeric = float(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        return int(numeric) if numeric.is_integer() else None
+
+
+def _parse_citation_ids(answer: Any) -> set[int]:
+    """Extract report ids cited as [Data: Reports (...)] in a map point."""
+    if not isinstance(answer, str):
+        return set()
+    ids: set[int] = set()
+    for match in _CITATION_RE.finditer(answer):
+        for token in match.group(1).split(","):
+            token = token.strip()
+            if token.startswith("+"):
+                continue
+            leading = re.match(r"\d+", token)
+            if leading:
+                ids.add(int(leading.group()))
+    return ids
+
+
+def _batch_report_ids(batch_text: str) -> set[int]:
+    """Extract report ids from one batch of report context text."""
+    ids: set[int] = set()
+    in_table = False
+    for row in csv.reader(io.StringIO(batch_text), delimiter="|"):
+        if not row:
+            continue
+        cells = [cell.strip() for cell in row]
+        if cells[0] == "id" and len(cells) > 1 and cells[1] == "title":
+            in_table = True
+            continue
+        if in_table:
+            report_id = _report_id(cells[0])
+            if report_id is not None:
+                ids.add(report_id)
+    return ids
+
+
+def _context_report_ids(context_records: dict[str, pd.DataFrame]) -> set[int]:
+    """Collect every report id present in the context records."""
+    ids: set[int] = set()
+    for frame in context_records.values():
+        if "id" not in frame.columns:
+            continue
+        for value in frame["id"]:
+            report_id = _report_id(value)
+            if report_id is not None:
+                ids.add(report_id)
+    return ids
+
+
+def _filter_context_records(
+    context_records: dict[str, pd.DataFrame],
+    report_ids: set[int],
+    report_scores: dict[int, float] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Filter context records to the given report ids, keeping other frames unchanged.
+
+    When report scores are given, rows are ordered by descending score;
+    rows without a score keep their original relative order at the end.
+    """
+    filtered: dict[str, pd.DataFrame] = {}
+    for name, frame in context_records.items():
+        if "id" not in frame.columns:
+            filtered[name] = frame
+            continue
+        mask = frame["id"].apply(lambda value: _report_id(value) in report_ids)
+        filtered_frame = frame[mask].copy()
+        if report_scores:
+            scores = [
+                report_scores.get(_report_id(value)) for value in filtered_frame["id"]
+            ]
+            order = sorted(
+                range(len(scores)),
+                key=lambda position: (
+                    scores[position] is None,
+                    -(scores[position] or 0.0),
+                    position,
+                ),
+            )
+            filtered_frame = filtered_frame.iloc[order]
+        filtered[name] = filtered_frame
+    return filtered
+
+
+def compute_contributing_context(
+    map_responses: list[SearchResult],
+    context_records: dict[str, pd.DataFrame],
+    context_chunks: str | list[str] | None = None,
+    batch_report_ids: list[set[int]] | None = None,
+    final_text: str | None = None,
+) -> tuple[dict[str, pd.DataFrame], str]:
+    """Attribute contributing reports from map-point citations.
+
+    A surviving point (score > 0) contributes its valid cited report ids,
+    validated against its own batch when batch alignment is available and
+    against all context report ids otherwise. A surviving point with no
+    valid citation contributes its whole batch instead. When final_text
+    cites reports within that contributing set, only those reports are
+    kept. Returns the filtered context records and the attribution mode:
+    "final" when the final answer cited contributing reports, else
+    "cited" when every surviving point was cited, "batch" when any
+    fallback was used, or "all" when no point was citable. Contributing
+    reports are ordered by descending maximum point score, except in
+    "all" mode, which keeps the original order.
+    """
+    batch_ids: dict[int, set[int]] = {}
+    if batch_report_ids is not None:
+        batch_ids = dict(enumerate(batch_report_ids))
+    elif context_chunks is not None:
+        chunks = [context_chunks] if isinstance(context_chunks, str) else context_chunks
+        batch_ids = {
+            index: _batch_report_ids(chunk)
+            for index, chunk in enumerate(chunks)
+            if isinstance(chunk, str)
+        }
+    else:
+        for index, response in enumerate(map_responses):
+            batch_text = response.context_text
+            if not isinstance(batch_text, str):
+                batch_text = response.context_data
+            if isinstance(batch_text, str):
+                batch_ids[index] = _batch_report_ids(batch_text)
+
+    all_ids = _context_report_ids(context_records)
+    contributing_ids: set[int] = set()
+    report_scores: dict[int, float] = {}
+    surviving = 0
+    cited_points = 0
+    fallback_used = False
+
+    for index, response in enumerate(map_responses):
+        if not isinstance(response.response, list):
+            continue
+        allowed_ids = batch_ids.get(index) or all_ids
+        for element in response.response:
+            if not isinstance(element, dict) or "score" not in element:
+                continue
+            try:
+                score = float(element["score"])
+            except (TypeError, ValueError):
+                continue
+            if score <= 0:
+                continue
+            surviving += 1
+            answer = element.get("answer", element.get("description"))
+            valid_ids = _parse_citation_ids(answer) & allowed_ids
+            if valid_ids:
+                cited_points += 1
+                contributing_ids.update(valid_ids)
+                for report_id in valid_ids:
+                    report_scores[report_id] = max(
+                        report_scores.get(report_id, 0.0), score
+                    )
+            else:
+                fallback_used = True
+                contributing_ids.update(allowed_ids)
+                for report_id in allowed_ids:
+                    report_scores[report_id] = max(
+                        report_scores.get(report_id, 0.0), score
+                    )
+
+    if surviving == 0 or cited_points == 0:
+        return dict(context_records), "all"
+    final_ids = _parse_citation_ids(final_text) & contributing_ids
+    if final_ids:
+        return (
+            _filter_context_records(context_records, final_ids, report_scores),
+            "final",
+        )
+    mode = "batch" if fallback_used else "cited"
+    return (
+        _filter_context_records(context_records, contributing_ids, report_scores),
+        mode,
+    )
+
 
 @dataclass(kw_only=True)
 class GlobalSearchResult(SearchResult):
@@ -50,6 +240,8 @@ class GlobalSearchResult(SearchResult):
     map_responses: list[SearchResult]
     reduce_context_data: str | list[pd.DataFrame] | dict[str, pd.DataFrame]
     reduce_context_text: str | list[str] | dict[str, str]
+    contributing_context_data: dict[str, pd.DataFrame] | None = None
+    attribution_mode: str = "all"
 
 
 class GlobalSearch(BaseSearch[GlobalContextBuilder]):
@@ -102,6 +294,8 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         self.reduce_max_length = reduce_max_length
 
         self.semaphore = asyncio.Semaphore(concurrent_coroutines)
+        self.contributing_context_data: dict[str, pd.DataFrame] | None = None
+        self.attribution_mode: str = "all"
 
     async def stream_search(
         self,
@@ -131,13 +325,25 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             callback.on_map_response_end(map_responses)  # type: ignore
             callback.on_context(context_result.context_records)
 
+        final_text_parts: list[str] = []
         async for response in self._stream_reduce_response(
             map_responses=map_responses,  # type: ignore
             query=query,
             max_length=self.reduce_max_length,
             model_parameters=self.reduce_llm_params,
         ):
+            final_text_parts.append(response)
             yield response
+
+        (
+            self.contributing_context_data,
+            self.attribution_mode,
+        ) = compute_contributing_context(
+            map_responses=map_responses,  # type: ignore
+            context_records=context_result.context_records,
+            context_chunks=context_result.context_chunks,
+            final_text="".join(final_text_parts),
+        )
 
     async def search(
         self,
@@ -197,6 +403,17 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         prompt_tokens["reduce"] = reduce_response.prompt_tokens
         output_tokens["reduce"] = reduce_response.output_tokens
 
+        contributing_context_data, attribution_mode = compute_contributing_context(
+            map_responses=map_responses,
+            context_records=context_result.context_records,
+            context_chunks=context_result.context_chunks,
+            final_text=reduce_response.response
+            if isinstance(reduce_response.response, str)
+            else None,
+        )
+        self.contributing_context_data = contributing_context_data
+        self.attribution_mode = attribution_mode
+
         return GlobalSearchResult(
             response=reduce_response.response,
             context_data=context_result.context_records,
@@ -204,6 +421,8 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             map_responses=map_responses,
             reduce_context_data=reduce_response.context_data,
             reduce_context_text=reduce_response.context_text,
+            contributing_context_data=contributing_context_data,
+            attribution_mode=attribution_mode,
             completion_time=time.time() - start_time,
             llm_calls=sum(llm_calls.values()),
             prompt_tokens=sum(prompt_tokens.values()),
@@ -506,16 +725,20 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             .add_user_message(query)
         )
 
-        response_search: AsyncIterator[
-            LLMCompletionChunk
-        ] = await self.model.completion_async(
-            messages=messages_builder.build(),
-            stream=True,
-            **llm_kwargs.get("model_parameters", {}),
-        )  # type: ignore
+        try:
+            response_search: AsyncIterator[
+                LLMCompletionChunk
+            ] = await self.model.completion_async(
+                messages=messages_builder.build(),
+                stream=True,
+                **llm_kwargs.get("model_parameters", {}),
+            )  # type: ignore
 
-        async for chunk in response_search:
-            response_text = chunk.choices[0].delta.content or ""
-            for callback in self.callbacks:
-                callback.on_llm_new_token(response_text)
-            yield response_text
+            async for chunk in response_search:
+                response_text = chunk.choices[0].delta.content or ""
+                for callback in self.callbacks:
+                    callback.on_llm_new_token(response_text)
+                yield response_text
+        except Exception:
+            logger.exception("Exception in _stream_reduce_response")
+            yield NO_DATA_ANSWER
