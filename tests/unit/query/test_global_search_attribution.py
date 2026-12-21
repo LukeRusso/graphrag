@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pandas as pd
 import pytest
+from graphrag.api import query as query_api
 from graphrag.query.context_builder.builders import (
     ContextBuilderResult,
     GlobalContextBuilder,
@@ -22,6 +23,8 @@ from graphrag.query.structured_search.global_search.search import (
     _parse_citation_ids,
     compute_contributing_context,
 )
+
+from tests.unit.config.utils import get_default_graphrag_config
 
 BATCH_ONE = "-----Reports-----\nid|title|summary\n1|Alpha|first\n2|Beta|second\n"
 BATCH_TWO = "id|title|summary\n3|Gamma|third\n4|Delta|fourth\n"
@@ -260,6 +263,7 @@ def test_result_defaults_to_no_attribution() -> None:
     )
     assert result.contributing_context_data is None
     assert result.attribution_mode == "all"
+    assert result.phase_elapsed_s == {}
 
 
 @pytest.mark.asyncio
@@ -559,3 +563,140 @@ async def test_stream_search_final_citations_from_accumulated_text() -> None:
     assert engine.attribution_mode == "final"
     assert engine.contributing_context_data is not None
     assert _ids(engine.contributing_context_data) == ["2"]
+
+
+@pytest.mark.asyncio
+async def test_search_populates_phase_elapsed_s() -> None:
+    payloads = [
+        json.dumps({
+            "points": [{"description": "Alpha [Data: Reports (1)]", "score": 10}]
+        }),
+        json.dumps({
+            "points": [{"description": "Gamma [Data: Reports (3)]", "score": 5}]
+        }),
+    ]
+    result = await _engine(payloads).search("query")
+    assert set(result.phase_elapsed_s) == {"build_context", "map", "reduce"}
+    assert all(
+        isinstance(value, float) and value >= 0
+        for value in result.phase_elapsed_s.values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_search_populates_phase_elapsed_s() -> None:
+    payloads = [
+        json.dumps({
+            "points": [{"description": "Alpha [Data: Reports (1)]", "score": 10}]
+        }),
+        json.dumps({
+            "points": [{"description": "Gamma [Data: Reports (3)]", "score": 5}]
+        }),
+    ]
+    engine = _engine(payloads)
+    chunks = [chunk async for chunk in engine.stream_search("query")]
+    assert chunks == ["final answer"]
+    assert set(engine.phase_elapsed_s) == {"build_context", "map", "reduce"}
+    assert all(
+        isinstance(value, float) and value >= 0
+        for value in engine.phase_elapsed_s.values()
+    )
+
+
+class _FakeApiEngine:
+    def __init__(self, callbacks: list[Any] | None) -> None:
+        self.callbacks = callbacks or []
+
+    async def search(self, query: str) -> GlobalSearchResult:
+        return GlobalSearchResult(
+            response="final answer",
+            context_data=_records(),
+            context_text=[BATCH_ONE, BATCH_TWO],
+            map_responses=[],
+            reduce_context_data="",
+            reduce_context_text="",
+            completion_time=0.6,
+            llm_calls=3,
+            prompt_tokens=30,
+            output_tokens=6,
+            llm_calls_categories={"build_context": 0, "map": 2, "reduce": 1},
+            prompt_tokens_categories={
+                "build_context": 0,
+                "map": 20,
+                "reduce": 10,
+            },
+            output_tokens_categories={"build_context": 0, "map": 4, "reduce": 2},
+            contributing_context_data=_filter_context_records(_records(), {1, 3}),
+            attribution_mode="cited",
+            phase_elapsed_s={
+                "build_context": 0.1,
+                "map": 0.2,
+                "reduce": 0.3,
+            },
+        )
+
+    async def stream_search(self, query: str) -> Any:
+        for callback in self.callbacks:
+            callback.on_map_response_start([BATCH_ONE, BATCH_TWO])
+            callback.on_map_response_end(_cited_responses())
+            callback.on_context(_records())
+        yield "final answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("return_contributing", "return_metrics"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+async def test_api_global_search_tuple_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+    return_contributing: bool,
+    return_metrics: bool,
+) -> None:
+    def fake_get_engine(config: Any, **kwargs: Any) -> _FakeApiEngine:
+        return _FakeApiEngine(kwargs.get("callbacks"))
+
+    monkeypatch.setattr(query_api, "get_global_search_engine", fake_get_engine)
+    monkeypatch.setattr(query_api, "init_loggers", lambda **kwargs: None)
+    monkeypatch.setattr(query_api, "read_indexer_communities", lambda *a, **k: [])
+    monkeypatch.setattr(query_api, "read_indexer_reports", lambda *a, **k: [])
+    monkeypatch.setattr(query_api, "read_indexer_entities", lambda *a, **k: [])
+    monkeypatch.setattr(query_api, "load_search_prompt", lambda *a, **k: "prompt")
+    result = await query_api.global_search(
+        config=get_default_graphrag_config(),
+        entities=pd.DataFrame(),
+        communities=pd.DataFrame(),
+        community_reports=pd.DataFrame(),
+        community_level=0,
+        dynamic_community_selection=False,
+        response_type="multiple paragraphs",
+        query="query",
+        return_contributing=return_contributing,
+        return_metrics=return_metrics,
+    )
+    expected_metrics = {
+        "prompt_tokens": {"build_context": 0, "map": 20, "reduce": 10},
+        "output_tokens": {"build_context": 0, "map": 4, "reduce": 2},
+        "llm_calls": {"build_context": 0, "map": 2, "reduce": 1},
+        "phase_elapsed_s": {"build_context": 0.1, "map": 0.2, "reduce": 0.3},
+    }
+    if not return_contributing and not return_metrics:
+        assert len(result) == 2
+        assert result[0] == "final answer"
+        assert _ids(cast("dict[str, pd.DataFrame]", result[1])) == ["1", "2", "3", "4"]
+    elif return_contributing and not return_metrics:
+        assert len(result) == 4
+        assert result[0] == "final answer"
+        assert _ids(result[2]) == ["1", "3"]
+        assert result[3] == "cited"
+    elif return_metrics and not return_contributing:
+        assert len(result) == 3
+        assert result[0] == "final answer"
+        assert _ids(cast("dict[str, pd.DataFrame]", result[1])) == ["1", "2", "3", "4"]
+        assert result[2] == expected_metrics
+    else:
+        assert len(result) == 5
+        assert result[0] == "final answer"
+        assert _ids(result[2]) == ["1", "3"]
+        assert result[3] == "cited"
+        assert result[4] == expected_metrics

@@ -50,6 +50,7 @@ from graphrag.query.indexer_adapters import (
 )
 from graphrag.query.structured_search.base import SearchResult
 from graphrag.query.structured_search.global_search.search import (
+    GlobalSearch,
     compute_contributing_context,
 )
 from graphrag.utils.api import (
@@ -61,6 +62,43 @@ from graphrag.utils.cli import redact
 
 # Initialize standard logger
 logger = logging.getLogger(__name__)
+
+
+def _build_global_search_engine(
+    config: GraphRagConfig,
+    entities: pd.DataFrame,
+    communities: pd.DataFrame,
+    community_reports: pd.DataFrame,
+    community_level: int | None,
+    dynamic_community_selection: bool,
+    response_type: str,
+    callbacks: list[QueryCallbacks] | None,
+) -> GlobalSearch:
+    communities_ = read_indexer_communities(communities, community_reports)
+    reports = read_indexer_reports(
+        community_reports,
+        communities,
+        community_level=community_level,
+        dynamic_community_selection=dynamic_community_selection,
+    )
+    entities_ = read_indexer_entities(
+        entities, communities, community_level=community_level
+    )
+    map_prompt = load_search_prompt(config.global_search.map_prompt)
+    reduce_prompt = load_search_prompt(config.global_search.reduce_prompt)
+    knowledge_prompt = load_search_prompt(config.global_search.knowledge_prompt)
+    return get_global_search_engine(
+        config,
+        reports=reports,
+        entities=entities_,
+        communities=communities_,
+        response_type=response_type,
+        dynamic_community_selection=dynamic_community_selection,
+        map_system_prompt=map_prompt,
+        reduce_system_prompt=reduce_prompt,
+        general_knowledge_inclusion_prompt=knowledge_prompt,
+        callbacks=callbacks,
+    )
 
 
 @validate_call(config={"arbitrary_types_allowed": True})
@@ -76,6 +114,7 @@ async def global_search(
     callbacks: list[QueryCallbacks] | None = None,
     verbose: bool = False,
     return_contributing: bool = False,
+    return_metrics: bool = False,
 ) -> (
     tuple[
         str | dict[str, Any] | list[dict[str, Any]],
@@ -86,6 +125,18 @@ async def global_search(
         str | list[pd.DataFrame] | dict[str, pd.DataFrame],
         dict[str, pd.DataFrame],
         str,
+    ]
+    | tuple[
+        str | dict[str, Any] | list[dict[str, Any]],
+        str | list[pd.DataFrame] | dict[str, pd.DataFrame],
+        dict[str, dict[str, int | float]],
+    ]
+    | tuple[
+        str | dict[str, Any] | list[dict[str, Any]],
+        str | list[pd.DataFrame] | dict[str, pd.DataFrame],
+        dict[str, pd.DataFrame],
+        str,
+        dict[str, dict[str, int | float]],
     ]
 ):
     """Perform a global search and return the context data and response.
@@ -133,6 +184,33 @@ async def global_search(
     callbacks.append(local_callbacks)
 
     logger.debug("Executing global search query: %s", query)
+    if return_metrics:
+        search_engine = _build_global_search_engine(
+            config=config,
+            entities=entities,
+            communities=communities,
+            community_reports=community_reports,
+            community_level=community_level,
+            dynamic_community_selection=dynamic_community_selection,
+            response_type=response_type,
+            callbacks=callbacks,
+        )
+        result = await search_engine.search(query=query)
+        metrics: dict[str, dict[str, int | float]] = {
+            "prompt_tokens": dict(result.prompt_tokens_categories or {}),
+            "output_tokens": dict(result.output_tokens_categories or {}),
+            "llm_calls": dict(result.llm_calls_categories or {}),
+            "phase_elapsed_s": dict(result.phase_elapsed_s),
+        }
+        if return_contributing:
+            return (
+                result.response,
+                result.context_data,
+                result.contributing_context_data or {},
+                result.attribution_mode,
+                metrics,
+            )
+        return result.response, result.context_data, metrics
     async for chunk in global_search_streaming(
         config=config,
         entities=entities,
@@ -191,31 +269,15 @@ def global_search_streaming(
     """
     init_loggers(config=config, verbose=verbose, filename="query.log")
 
-    communities_ = read_indexer_communities(communities, community_reports)
-    reports = read_indexer_reports(
-        community_reports,
-        communities,
+    logger.debug("Executing streaming global search query: %s", query)
+    search_engine = _build_global_search_engine(
+        config=config,
+        entities=entities,
+        communities=communities,
+        community_reports=community_reports,
         community_level=community_level,
         dynamic_community_selection=dynamic_community_selection,
-    )
-    entities_ = read_indexer_entities(
-        entities, communities, community_level=community_level
-    )
-    map_prompt = load_search_prompt(config.global_search.map_prompt)
-    reduce_prompt = load_search_prompt(config.global_search.reduce_prompt)
-    knowledge_prompt = load_search_prompt(config.global_search.knowledge_prompt)
-
-    logger.debug("Executing streaming global search query: %s", query)
-    search_engine = get_global_search_engine(
-        config,
-        reports=reports,
-        entities=entities_,
-        communities=communities_,
         response_type=response_type,
-        dynamic_community_selection=dynamic_community_selection,
-        map_system_prompt=map_prompt,
-        reduce_system_prompt=reduce_prompt,
-        general_knowledge_inclusion_prompt=knowledge_prompt,
         callbacks=callbacks,
     )
     return search_engine.stream_search(query=query)

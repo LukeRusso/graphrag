@@ -11,7 +11,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -242,6 +242,7 @@ class GlobalSearchResult(SearchResult):
     reduce_context_text: str | list[str] | dict[str, str]
     contributing_context_data: dict[str, pd.DataFrame] | None = None
     attribution_mode: str = "all"
+    phase_elapsed_s: dict[str, float] = field(default_factory=dict)
 
 
 class GlobalSearch(BaseSearch[GlobalContextBuilder]):
@@ -296,6 +297,7 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         self.semaphore = asyncio.Semaphore(concurrent_coroutines)
         self.contributing_context_data: dict[str, pd.DataFrame] | None = None
         self.attribution_mode: str = "all"
+        self.phase_elapsed_s: dict[str, float] = {}
 
     async def stream_search(
         self,
@@ -303,14 +305,19 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         conversation_history: ConversationHistory | None = None,
     ) -> AsyncGenerator[str, None]:
         """Stream the global search response."""
+        phase_elapsed_s: dict[str, float] = {}
+        self.phase_elapsed_s = phase_elapsed_s
+        phase_start = time.time()
         context_result = await self.context_builder.build_context(
             query=query,
             conversation_history=conversation_history,
             **self.context_builder_params,
         )
+        phase_elapsed_s["build_context"] = time.time() - phase_start
         for callback in self.callbacks:
             callback.on_map_response_start(context_result.context_chunks)  # type: ignore
 
+        phase_start = time.time()
         map_responses = await asyncio.gather(*[
             self._map_response_single_batch(
                 context_data=data,
@@ -320,20 +327,27 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             )
             for data in context_result.context_chunks
         ])
+        phase_elapsed_s["map"] = time.time() - phase_start
 
         for callback in self.callbacks:
             callback.on_map_response_end(map_responses)  # type: ignore
             callback.on_context(context_result.context_records)
 
         final_text_parts: list[str] = []
+        reduce_elapsed = 0.0
+        segment_start = time.time()
         async for response in self._stream_reduce_response(
             map_responses=map_responses,  # type: ignore
             query=query,
             max_length=self.reduce_max_length,
             model_parameters=self.reduce_llm_params,
         ):
+            reduce_elapsed += time.time() - segment_start
             final_text_parts.append(response)
             yield response
+            segment_start = time.time()
+        reduce_elapsed += time.time() - segment_start
+        phase_elapsed_s["reduce"] = reduce_elapsed
 
         (
             self.contributing_context_data,
@@ -363,11 +377,14 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         llm_calls, prompt_tokens, output_tokens = {}, {}, {}
 
         start_time = time.time()
+        phase_elapsed_s: dict[str, float] = {}
+        phase_start = time.time()
         context_result = await self.context_builder.build_context(
             query=query,
             conversation_history=conversation_history,
             **self.context_builder_params,
         )
+        phase_elapsed_s["build_context"] = time.time() - phase_start
         llm_calls["build_context"] = context_result.llm_calls
         prompt_tokens["build_context"] = context_result.prompt_tokens
         output_tokens["build_context"] = context_result.output_tokens
@@ -375,6 +392,7 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         for callback in self.callbacks:
             callback.on_map_response_start(context_result.context_chunks)  # type: ignore
 
+        phase_start = time.time()
         map_responses = await asyncio.gather(*[
             self._map_response_single_batch(
                 context_data=data,
@@ -384,6 +402,7 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             )
             for data in context_result.context_chunks
         ])
+        phase_elapsed_s["map"] = time.time() - phase_start
 
         for callback in self.callbacks:
             callback.on_map_response_end(map_responses)
@@ -394,11 +413,13 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         output_tokens["map"] = sum(response.output_tokens for response in map_responses)
 
         # Step 2: Combine the intermediate answers from step 2 to generate the final answer
+        phase_start = time.time()
         reduce_response = await self._reduce_response(
             map_responses=map_responses,
             query=query,
             **self.reduce_llm_params,
         )
+        phase_elapsed_s["reduce"] = time.time() - phase_start
         llm_calls["reduce"] = reduce_response.llm_calls
         prompt_tokens["reduce"] = reduce_response.prompt_tokens
         output_tokens["reduce"] = reduce_response.output_tokens
@@ -413,6 +434,7 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         )
         self.contributing_context_data = contributing_context_data
         self.attribution_mode = attribution_mode
+        self.phase_elapsed_s = phase_elapsed_s
 
         return GlobalSearchResult(
             response=reduce_response.response,
@@ -430,6 +452,7 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             llm_calls_categories=llm_calls,
             prompt_tokens_categories=prompt_tokens,
             output_tokens_categories=output_tokens,
+            phase_elapsed_s=phase_elapsed_s,
         )
 
     async def _map_response_single_batch(
