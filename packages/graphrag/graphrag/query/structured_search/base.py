@@ -3,8 +3,9 @@
 
 """Base classes for search algos."""
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
@@ -23,6 +24,63 @@ from graphrag.query.context_builder.conversation_history import (
 
 if TYPE_CHECKING:
     from graphrag_llm.completion import LLMCompletion
+    from graphrag_llm.types import LLMCompletionChunk
+
+_DEFAULT_COMPLETION_TIMEOUT_S = 600.0
+
+
+def effective_completion_timeout(
+    model: "LLMCompletion", llm_kwargs: dict[str, Any]
+) -> float:
+    """Return the request timeout governing a completion call.
+
+    An explicit ``timeout`` (or ``request_timeout``) in the call kwargs wins,
+    then the timeout baked into the completion model, then 600 seconds.
+    """
+    for key in ("timeout", "request_timeout"):
+        value = llm_kwargs.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+    model_timeout = getattr(model, "_timeout", None)
+    if model_timeout is not None:
+        try:
+            return float(model_timeout)
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_COMPLETION_TIMEOUT_S
+
+
+async def bounded_stream_texts(
+    stream: AsyncIterator["LLMCompletionChunk"],
+    model: "LLMCompletion",
+    llm_kwargs: dict[str, Any],
+) -> AsyncGenerator[str, None]:
+    """Yield chunk texts from a streaming completion, bounding idle time.
+
+    Raises TimeoutError when the stream produces no chunk within the bound:
+    twice the effective request timeout for the first chunk, which can lag
+    behind queueing and prefill, and the timeout itself between chunks.
+    """
+    timeout = effective_completion_timeout(model, llm_kwargs)
+    iterator = aiter(stream)
+    first_chunk = True
+    while True:
+        bound = timeout * 2 if first_chunk else timeout
+        try:
+            chunk = await asyncio.wait_for(iterator.__anext__(), bound)
+        except StopAsyncIteration:
+            return
+        except TimeoutError as exc:
+            msg = (
+                f"streaming completion idle for over {bound:g} seconds "
+                "waiting for the next chunk"
+            )
+            raise TimeoutError(msg) from exc
+        first_chunk = False
+        yield chunk.choices[0].delta.content or ""
 
 
 @dataclass

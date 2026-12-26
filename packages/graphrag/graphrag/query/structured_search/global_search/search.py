@@ -37,7 +37,12 @@ from graphrag.query.context_builder.conversation_history import (
     ConversationHistory,
 )
 from graphrag.query.llm.text_utils import try_parse_json_object
-from graphrag.query.structured_search.base import BaseSearch, SearchResult
+from graphrag.query.structured_search.base import (
+    BaseSearch,
+    SearchResult,
+    bounded_stream_texts,
+    effective_completion_timeout,
+)
 
 if TYPE_CHECKING:
     from graphrag_llm.completion import LLMCompletion
@@ -477,12 +482,19 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
             )
 
             async with self.semaphore:
-                model_response = await self.model.completion_async(
-                    messages=messages_builder.build(),
-                    response_format_json_object=True,
-                    **llm_kwargs,
+
+                async def fetch_response() -> str:
+                    model_response = await self.model.completion_async(
+                        messages=messages_builder.build(),
+                        response_format_json_object=True,
+                        **llm_kwargs,
+                    )
+                    return await gather_completion_response_async(model_response)
+
+                search_response = await asyncio.wait_for(
+                    fetch_response(),
+                    effective_completion_timeout(self.model, llm_kwargs),
                 )
-                search_response = await gather_completion_response_async(model_response)
                 logger.debug("Map response: %s", search_response)
             try:
                 # parse search response json
@@ -645,8 +657,9 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
                 **llm_kwargs,
             )  # type: ignore
 
-            async for chunk in response_search:
-                response_text = chunk.choices[0].delta.content or ""
+            async for response_text in bounded_stream_texts(
+                response_search, self.model, llm_kwargs
+            ):
                 search_response += response_text
                 for callback in self.callbacks:
                     callback.on_llm_new_token(response_text)
@@ -660,6 +673,8 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
                 prompt_tokens=len(self.tokenizer.encode(search_prompt)),
                 output_tokens=len(self.tokenizer.encode(search_response)),
             )
+        except TimeoutError:
+            raise
         except Exception:
             logger.exception("Exception in reduce_response")
             return SearchResult(
@@ -749,19 +764,23 @@ class GlobalSearch(BaseSearch[GlobalContextBuilder]):
         )
 
         try:
+            reduce_params = llm_kwargs.get("model_parameters", {})
             response_search: AsyncIterator[
                 LLMCompletionChunk
             ] = await self.model.completion_async(
                 messages=messages_builder.build(),
                 stream=True,
-                **llm_kwargs.get("model_parameters", {}),
+                **reduce_params,
             )  # type: ignore
 
-            async for chunk in response_search:
-                response_text = chunk.choices[0].delta.content or ""
+            async for response_text in bounded_stream_texts(
+                response_search, self.model, reduce_params
+            ):
                 for callback in self.callbacks:
                     callback.on_llm_new_token(response_text)
                 yield response_text
+        except TimeoutError:
+            raise
         except Exception:
             logger.exception("Exception in _stream_reduce_response")
             yield NO_DATA_ANSWER
