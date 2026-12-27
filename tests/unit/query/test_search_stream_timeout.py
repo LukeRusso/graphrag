@@ -10,10 +10,15 @@ import pandas as pd
 import pytest
 from graphrag.prompts.query.global_search_reduce_system_prompt import NO_DATA_ANSWER
 from graphrag.query.context_builder.builders import (
+    BasicContextBuilder,
     ContextBuilderResult,
     GlobalContextBuilder,
     LocalContextBuilder,
 )
+from graphrag.query.question_gen.local_gen import LocalQuestionGen
+from graphrag.query.structured_search.base import SearchResult
+from graphrag.query.structured_search.basic_search.search import BasicSearch
+from graphrag.query.structured_search.drift_search.search import DRIFTSearch
 from graphrag.query.structured_search.global_search.search import GlobalSearch
 from graphrag.query.structured_search.local_search.search import LocalSearch
 
@@ -21,6 +26,9 @@ from graphrag.query.structured_search.local_search.search import LocalSearch
 class _FakeTokenizer:
     def encode(self, text: str) -> list[str]:
         return text.split()
+
+    def num_tokens(self, text: str) -> int:
+        return len(self.encode(text))
 
 
 def _chunk(text: str) -> Any:
@@ -35,8 +43,10 @@ class _FakeModel:
         map_payloads: list[str] | None = None,
         stream_script: list[tuple[float, str | None]] | None = None,
         map_hangs: bool = False,
+        model_timeout: float | None = None,
     ) -> None:
         self.tokenizer = _FakeTokenizer()
+        self._timeout = model_timeout
         self.map_payloads = map_payloads or []
         self.stream_script = stream_script or [(0.0, "final answer")]
         self.map_hangs = map_hangs
@@ -93,6 +103,19 @@ class _FakeLocalContextBuilder(LocalContextBuilder):
     ) -> ContextBuilderResult:
         return ContextBuilderResult(
             context_chunks="local context",
+            context_records=_records(),
+        )
+
+
+class _FakeBasicContextBuilder(BasicContextBuilder):
+    def build_context(
+        self,
+        query: str,
+        conversation_history: Any = None,
+        **kwargs: Any,
+    ) -> ContextBuilderResult:
+        return ContextBuilderResult(
+            context_chunks="basic context",
             context_records=_records(),
         )
 
@@ -196,3 +219,148 @@ async def test_local_search_hang_after_first_chunk_raises_timeout() -> None:
     with pytest.raises(TimeoutError, match="idle"):
         await engine.search("query")
     assert time.monotonic() - start < 2
+
+
+def _basic_engine(model: _FakeModel) -> BasicSearch:
+    return BasicSearch(
+        model=cast("Any", model),
+        context_builder=_FakeBasicContextBuilder(),
+        tokenizer=cast("Any", _FakeTokenizer()),
+        model_params={"timeout": 0.05},
+    )
+
+
+def _question_gen(model: _FakeModel) -> LocalQuestionGen:
+    return LocalQuestionGen(
+        model=cast("Any", model),
+        context_builder=_FakeLocalContextBuilder(),
+        tokenizer=cast("Any", _FakeTokenizer()),
+        system_prompt="ctx {context_data} n={question_count}",
+        model_params={"timeout": 0.05},
+    )
+
+
+def _drift_engine(model: _FakeModel) -> DRIFTSearch:
+    engine = object.__new__(DRIFTSearch)
+    engine.model = cast("Any", model)
+    engine.callbacks = []
+    engine.context_builder = cast(
+        "Any",
+        SimpleNamespace(
+            reduce_system_prompt="{context_data} {response_type}",
+            response_type="multiple paragraphs",
+            config=SimpleNamespace(
+                reduce_temperature=0,
+                reduce_max_completion_tokens=100,
+            ),
+        ),
+    )
+
+    async def fake_search(**kwargs: Any) -> SearchResult:
+        await asyncio.sleep(0)
+        return SearchResult(
+            response="state",
+            context_data={},
+            context_text="",
+            completion_time=0.0,
+            llm_calls=0,
+            prompt_tokens=0,
+            output_tokens=0,
+        )
+
+    cast("Any", engine).search = fake_search
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_basic_search_hang_after_first_chunk_raises_timeout() -> None:
+    model = _FakeModel(stream_script=[(0.0, "partial"), (0.0, None)])
+    engine = _basic_engine(model)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match="idle"):
+        await engine.search("query")
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_basic_search_normal_multi_chunk_stream_assembles_response() -> None:
+    model = _FakeModel(stream_script=[(0.0, "final "), (0.0, "answer")])
+    engine = _basic_engine(model)
+    result = await engine.search("query")
+    assert result.response == "final answer"
+
+
+@pytest.mark.asyncio
+async def test_basic_stream_search_hang_after_first_chunk_raises_timeout() -> None:
+    model = _FakeModel(stream_script=[(0.0, "partial"), (0.0, None)])
+    engine = _basic_engine(model)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match="idle"):
+        async for _ in engine.stream_search("query"):
+            pass
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_basic_stream_search_normal_stream_yields_chunks() -> None:
+    model = _FakeModel(stream_script=[(0.0, "final "), (0.0, "answer")])
+    engine = _basic_engine(model)
+    chunks = [chunk async for chunk in engine.stream_search("query")]
+    assert "".join(chunks) == "final answer"
+
+
+@pytest.mark.asyncio
+async def test_question_gen_agenerate_hang_after_first_chunk_raises_timeout() -> None:
+    model = _FakeModel(stream_script=[(0.0, "partial"), (0.0, None)])
+    engine = _question_gen(model)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match="idle"):
+        await engine.agenerate([], "ctx", 2)
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_question_gen_agenerate_normal_stream_returns_questions() -> None:
+    model = _FakeModel(stream_script=[(0.0, "q1\n"), (0.0, "q2")])
+    engine = _question_gen(model)
+    result = await engine.agenerate([], "ctx", 2)
+    assert result.response == ["q1", "q2"]
+
+
+@pytest.mark.asyncio
+async def test_question_gen_generate_hang_after_first_chunk_raises_timeout() -> None:
+    model = _FakeModel(stream_script=[(0.0, "partial"), (0.0, None)])
+    engine = _question_gen(model)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match="idle"):
+        await engine.generate([], "ctx", 2)
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_question_gen_generate_normal_stream_returns_questions() -> None:
+    model = _FakeModel(stream_script=[(0.0, "q1\n"), (0.0, "q2")])
+    engine = _question_gen(model)
+    result = await engine.generate([], "ctx", 2)
+    assert result.response == ["q1", "q2"]
+
+
+@pytest.mark.asyncio
+async def test_drift_stream_hang_after_first_chunk_raises_timeout() -> None:
+    model = _FakeModel(
+        stream_script=[(0.0, "partial"), (0.0, None)], model_timeout=0.05
+    )
+    engine = _drift_engine(model)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match="idle"):
+        async for _ in engine.stream_search("query"):
+            pass
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_drift_stream_normal_stream_yields_chunks() -> None:
+    model = _FakeModel(stream_script=[(0.0, "final "), (0.0, "answer")])
+    engine = _drift_engine(model)
+    chunks = [chunk async for chunk in engine.stream_search("query")]
+    assert "".join(chunks) == "final answer"

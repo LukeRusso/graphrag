@@ -17,7 +17,11 @@ from graphrag.prompts.query.basic_search_system_prompt import (
 )
 from graphrag.query.context_builder.builders import BasicContextBuilder
 from graphrag.query.context_builder.conversation_history import ConversationHistory
-from graphrag.query.structured_search.base import BaseSearch, SearchResult
+from graphrag.query.structured_search.base import (
+    BaseSearch,
+    SearchResult,
+    bounded_stream_texts,
+)
 
 if TYPE_CHECKING:
     from graphrag_llm.completion import LLMCompletion
@@ -91,16 +95,17 @@ class BasicSearch(BaseSearch[BasicContextBuilder]):
 
             response = ""
 
-            response_stream: AsyncIterator[LLMCompletionChunk] = (
-                self.model.completion_async(
-                    messages=messages_builder.build(),
-                    stream=True,
-                    **self.model_params,
-                )
+            response_stream: AsyncIterator[
+                LLMCompletionChunk
+            ] = await self.model.completion_async(
+                messages=messages_builder.build(),
+                stream=True,
+                **self.model_params,
             )  # type: ignore
 
-            async for chunk in response_stream:
-                response_text = chunk.choices[0].delta.content or ""
+            async for response_text in bounded_stream_texts(
+                response_stream, self.model, self.model_params
+            ):
                 for callback in self.callbacks:
                     callback.on_llm_new_token(response_text)
                 response += response_text
@@ -125,6 +130,8 @@ class BasicSearch(BaseSearch[BasicContextBuilder]):
                 output_tokens_categories=output_tokens,
             )
 
+        except TimeoutError:
+            raise
         except Exception:
             logger.exception("Exception in _asearch")
             return SearchResult(
@@ -175,8 +182,9 @@ class BasicSearch(BaseSearch[BasicContextBuilder]):
             **self.model_params,
         )  # type: ignore
 
-        async for chunk in response_stream:
-            response_text = chunk.choices[0].delta.content or ""
+        async for response_text in bounded_stream_texts(
+            response_stream, self.model, self.model_params
+        ):
             for callback in self.callbacks:
                 callback.on_llm_new_token(response_text)
             yield response_text

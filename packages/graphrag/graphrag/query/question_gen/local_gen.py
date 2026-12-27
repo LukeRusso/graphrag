@@ -20,6 +20,7 @@ from graphrag.query.context_builder.conversation_history import (
     ConversationHistory,
 )
 from graphrag.query.question_gen.base import BaseQuestionGen, QuestionResult
+from graphrag.query.structured_search.base import bounded_stream_texts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -118,8 +119,9 @@ class LocalQuestionGen(BaseQuestionGen):
                 **self.model_params,
             )  # type: ignore
 
-            async for chunk in response_stream:
-                response_text = chunk.choices[0].delta.content or ""
+            async for response_text in bounded_stream_texts(
+                response_stream, self.model, self.model_params
+            ):
                 response += response_text
                 for callback in self.callbacks:
                     callback.on_llm_new_token(response_text)
@@ -135,6 +137,8 @@ class LocalQuestionGen(BaseQuestionGen):
                 prompt_tokens=self.tokenizer.num_tokens(system_prompt),
             )
 
+        except TimeoutError:
+            raise
         except Exception:
             logger.exception("Exception in generating question")
             return QuestionResult(
@@ -209,8 +213,9 @@ class LocalQuestionGen(BaseQuestionGen):
                 **self.model_params,
             )  # type: ignore
 
-            async for chunk in response_stream:
-                response_text = chunk.choices[0].delta.content or ""
+            async for response_text in bounded_stream_texts(
+                response_stream, self.model, self.model_params
+            ):
                 response += response_text
                 for callback in self.callbacks:
                     callback.on_llm_new_token(response_text)
@@ -226,6 +231,8 @@ class LocalQuestionGen(BaseQuestionGen):
                 prompt_tokens=self.tokenizer.num_tokens(system_prompt),
             )
 
+        except TimeoutError:
+            raise
         except Exception:
             logger.exception("Exception in generating questions")
             return QuestionResult(

@@ -18,7 +18,11 @@ from tqdm.asyncio import tqdm_asyncio
 from graphrag.callbacks.query_callbacks import QueryCallbacks
 from graphrag.query.context_builder.conversation_history import ConversationHistory
 from graphrag.query.context_builder.entity_extraction import EntityVectorStoreKey
-from graphrag.query.structured_search.base import BaseSearch, SearchResult
+from graphrag.query.structured_search.base import (
+    BaseSearch,
+    SearchResult,
+    bounded_stream_texts,
+)
 from graphrag.query.structured_search.drift_search.action import DriftAction
 from graphrag.query.structured_search.drift_search.drift_context import (
     DRIFTSearchContextBuilder,
@@ -457,8 +461,9 @@ class DRIFTSearch(BaseSearch[DRIFTSearchContextBuilder]):
             messages=messages_builder.build(), stream=True, **model_params
         )  # type: ignore
 
-        async for chunk in response_search:
-            response_text = chunk.choices[0].delta.content or ""
+        async for response_text in bounded_stream_texts(
+            response_search, self.model, model_params
+        ):
             for callback in self.callbacks:
                 callback.on_llm_new_token(response_text)
             yield response_text
