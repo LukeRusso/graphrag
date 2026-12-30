@@ -6,12 +6,14 @@ import pytest
 from graphrag.config.models.cluster_graph_config import (
     ClusterGraphConfig,
     LeidenClusterGraphConfig,
+    RandomClusterGraphConfig,
     VDStarClusterGraphConfig,
 )
 from graphrag.graphs.clustering.clustering_algorithm_factory import (
     ClusteringAlgorithmFactory,
 )
 from graphrag.graphs.hierarchical_leiden import HierarchicalLeiden
+from graphrag.graphs.hierarchical_random import HierarchicalRandom
 from graphrag.graphs.hierarchical_vdstar import HierarchicalVDStar
 
 from tests.unit.graph_utils import cfg
@@ -20,6 +22,11 @@ from tests.unit.graph_utils import cfg
 def test_leiden_config_returns_leiden():
     config = ClusteringAlgorithmFactory.from_config(cfg(LeidenClusterGraphConfig()))
     assert isinstance(config, HierarchicalLeiden)
+
+
+def test_random_config_returns_random():
+    config = ClusteringAlgorithmFactory.from_config(cfg(RandomClusterGraphConfig()))
+    assert isinstance(config, HierarchicalRandom)
 
 
 def test_vdstar_config_returns_vdstar():

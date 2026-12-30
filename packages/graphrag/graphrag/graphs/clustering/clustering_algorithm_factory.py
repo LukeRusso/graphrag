@@ -6,11 +6,13 @@ from graphrag_storage import create_storage
 
 from graphrag.config.models.cluster_graph_config import (
     LeidenClusterGraphConfig,
+    RandomClusterGraphConfig,
     VDStarClusterGraphConfig,
 )
 from graphrag.config.models.graph_rag_config import GraphRagConfig
 from graphrag.graphs.clustering.base_clustering_algorithm import IClusteringAlgorithm
 from graphrag.graphs.hierarchical_leiden import HierarchicalLeiden
+from graphrag.graphs.hierarchical_random import HierarchicalRandom
 from graphrag.graphs.hierarchical_vdstar import HierarchicalVDStar
 from graphrag.graphs.vdstar_state import VDSTAR_STATE_NAMESPACE
 
@@ -30,6 +32,8 @@ class ClusteringAlgorithmFactory:
         match config.cluster_graph:
             case LeidenClusterGraphConfig() as leiden_config:
                 return HierarchicalLeiden(leiden_config)
+            case RandomClusterGraphConfig() as random_config:
+                return HierarchicalRandom(random_config)
             case VDStarClusterGraphConfig() as vdstar_config:
                 state_storage = create_storage(config.update_output_storage).child(
                     VDSTAR_STATE_NAMESPACE

@@ -5,6 +5,7 @@ from graphrag.config.enums import CommunityUpdateMode
 from graphrag.config.models.cluster_graph_config import (
     BaseClusterGraphConfig,
     LeidenClusterGraphConfig,
+    RandomClusterGraphConfig,
     VDStarClusterGraphConfig,
 )
 from graphrag.config.models.graph_clustering_config_types import (
@@ -44,6 +45,19 @@ def test_vdstar_cluster_graph_config_defaults():
     assert config.rho == expected_rho
     assert config.seed is None
     assert config.update_mode == CommunityUpdateMode.Incremental
+
+
+def test_random_cluster_graph_config_defaults():
+    config: RandomClusterGraphConfig = RandomClusterGraphConfig()
+    assert config.algorithm == GraphClusteringAlgorithmType.RANDOM
+    assert config.seed == 42
+    assert config.top_level_group_count == 18
+    assert config.split_factor == 5
+    assert config.minimum_group_size == 4
+    assert config.max_levels is None
+
+    with pytest.raises(ValidationError):
+        RandomClusterGraphConfig(split_factor=1)
 
 
 def test_vdstar_cluster_graph_config_seed_parses():
