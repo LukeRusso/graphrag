@@ -95,7 +95,45 @@ class VDStarClusterGraphConfig(BaseClusterGraphConfig):
     )
 
 
+class RandomClusterGraphConfig(BaseClusterGraphConfig):
+    """Configuration section for clustering graphs using the Random algorithm."""
+
+    algorithm: Literal[GraphClusteringAlgorithmType.RANDOM] = Field(
+        description="Random graph clustering algorithm configuration.",
+        default=GraphClusteringAlgorithmType.RANDOM,
+    )
+
+    seed: int = Field(
+        description="The seed to use for the clustering.",
+        default=42,
+    )
+
+    top_level_group_count: int = Field(
+        description="The number of groups at the top level of the hierarchy.",
+        default=18,
+        gt=0,
+    )
+
+    split_factor: int = Field(
+        description="The maximum number of subgroups a group splits into.",
+        default=5,
+        gt=1,
+    )
+
+    minimum_group_size: int = Field(
+        description="Groups at or below this size are not split further.",
+        default=4,
+        gt=0,
+    )
+
+    max_levels: int | None = Field(
+        description="The maximum number of hierarchy levels, or None for no cap.",
+        default=None,
+        gt=0,
+    )
+
+
 ClusterGraphConfig = Annotated[
-    LeidenClusterGraphConfig | VDStarClusterGraphConfig,
+    LeidenClusterGraphConfig | VDStarClusterGraphConfig | RandomClusterGraphConfig,
     Field(discriminator="algorithm"),
 ]

@@ -6,3 +6,4 @@ class GraphClusteringAlgorithmType(StrEnum):
 
     LEIDEN = "Leiden"
     VDSTAR = "VDStar"
+    RANDOM = "Random"
